@@ -100,7 +100,7 @@ async function apiPost(path, body) {
     },
     body: JSON.stringify(body || {})
   });
-  if (!res.ok) throw new Error("Request failed: " + res.status);
+  if (!res.ok) { const e = new Error("Request failed: " + res.status); e.status = res.status; throw e; }
   return res.json();
 }
 function checkAccess() {
@@ -1750,6 +1750,7 @@ function CancelSurvey({ onBack, onDone }) {
   const [busy,setBusy]=useState(false);
   const [err,setErr]=useState(null);
   const [done,setDone]=useState(false);
+  const [result,setResult]=useState(null);
 
   const canSubmit = reason && feedback.trim() && followupOk!==null;
 
@@ -1757,20 +1758,37 @@ function CancelSurvey({ onBack, onDone }) {
     if (!canSubmit) return;
     setBusy(true); setErr(null);
     try {
-      await cancelSubscription(reason, feedback.trim(), followupOk, followupOk?(handle.trim()||null):null);
+      const r = await cancelSubscription(reason, feedback.trim(), followupOk, followupOk?(handle.trim()||null):null);
+      setResult(r);
       setDone(true);
     } catch(e) {
-      setErr("Something went wrong. Please try again.");
+      setErr(e && e.status===401
+        ? "Your session has expired. Please log in again, then try once more."
+        : "Something went wrong. Please try again.");
     }
     setBusy(false);
   }
+
+  const untilStr = result && result.accessUntil
+    ? new Date(result.accessUntil).toLocaleDateString(undefined,{month:"long",day:"numeric",year:"numeric"})
+    : null;
+  const doneTitle = result && result.mode==="nocard" ? "You're all set — nothing to cancel." : "Your subscription is cancelled.";
+  const doneBody = result && result.mode==="nocard"
+    ? (untilStr
+        ? "You never added a card, so you won't be charged. You'll keep access through "+untilStr+". Thank you for the honest feedback — it genuinely helps."
+        : "You never added a card, so you won't be charged. Thank you for the honest feedback — it genuinely helps.")
+    : result && result.mode==="already"
+      ? "Your subscription has ended and you won't be charged again. Thank you for the honest feedback — it genuinely helps."
+      : (untilStr
+          ? "You'll keep access through "+untilStr+", the end of your current billing period. Thank you for the honest feedback — it genuinely helps."
+          : "You'll keep access through the end of your current billing period. Thank you for the honest feedback — it genuinely helps.");
 
   if (done) return (
     <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", minHeight:"100vh", padding:"40px 24px", textAlign:"center" }}>
       <Fade>
         <div style={{ fontSize:"30px", marginBottom:"18px" }}>🤍</div>
-        <h2 style={{ fontFamily:F.display, fontSize:"24px", fontWeight:"400", color:C.text, marginBottom:"12px" }}>Your subscription is cancelled.</h2>
-        <p style={{ fontFamily:F.body, fontSize:"14px", color:C.textDim, lineHeight:"1.75", maxWidth:"300px", marginBottom:"28px" }}>You'll keep access through the end of your current billing period. Thank you for the honest feedback — it genuinely helps.</p>
+        <h2 style={{ fontFamily:F.display, fontSize:"24px", fontWeight:"400", color:C.text, marginBottom:"12px" }}>{doneTitle}</h2>
+        <p style={{ fontFamily:F.body, fontSize:"14px", color:C.textDim, lineHeight:"1.75", maxWidth:"300px", marginBottom:"28px" }}>{doneBody}</p>
         <GoldBtn onClick={onDone} outline>← Back</GoldBtn>
       </Fade>
     </div>
