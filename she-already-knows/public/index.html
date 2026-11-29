@@ -150,9 +150,39 @@ function hasPreviewed() {
 function markPreviewed() {
   try { localStorage.setItem("sak_previewed", "1"); } catch(e) {}
 }
+
+// ─── Journal helpers ──────────────────────────────────────────────────────────
+function callJournal(action, body) {
+  return apiPost("/.netlify/functions/journal", Object.assign({ action }, body || {}));
+}
+
+async function fetchJournalMemory() {
+  try {
+    var token = await authToken();
+    if (!token) return null;
+    var r = await callJournal("memory", { limit: 5 });
+    if (!r || !r.entries || r.entries.length === 0) return null;
+    return r.entries;
+  } catch(e) { return null; }
+}
+
+function buildMemoryContext(entries) {
+  if (!entries || entries.length === 0) return "";
+  var FLABELS = { fear_failure:"Fear of failure", overwhelm:"Overwhelm", fear_judgment:"Fear of judgment", no_self_trust:"Don't trust myself" };
+  var lines = entries.slice(0, 5).map(function(e) {
+    var date = new Date(e.created_at).toLocaleDateString("en-US", { month:"short", day:"numeric" });
+    var parts = [];
+    if (e.situation) parts.push('Was working on: "' + e.situation.slice(0, 100) + (e.situation.length > 100 ? "…" : "") + '"');
+    if (e.feeling) parts.push("Feeling: " + (FLABELS[e.feeling] || e.feeling));
+    if (e.ai_response) parts.push('Key insight: "' + e.ai_response.slice(0, 180) + (e.ai_response.length > 180 ? "…" : "") + '"');
+    if (e.body) parts.push('Her reflection: "' + e.body.slice(0, 120) + (e.body.length > 120 ? "…" : "") + '"');
+    return "[" + date + "] " + parts.join(" · ");
+  });
+  return "\nHER PAST SESSIONS (most recent first — build on her journey, don’t repeat the same insights):\n" + lines.join("\n") + "\n";
+}
 </script>
 <script type="text/babel">
-const {useState, useEffect} = React;
+const {useState, useEffect, useRef} = React;
 
 
 
@@ -462,6 +492,323 @@ function InputStyle({ value, onChange, placeholder, multi }) {
   return multi ? <textarea value={value} onChange={onChange} placeholder={placeholder} style={{...s,minHeight:"110px"}} {...f}/> : <input value={value} onChange={onChange} placeholder={placeholder} style={s} {...f}/>;
 }
 
+function FollowUpThread({ messages, onSend, sending }) {
+  const [text,setText]=useState("");
+  function handleSend() {
+    const t=text.trim();
+    if (!t||sending) return;
+    setText("");
+    onSend(t);
+  }
+  return (
+    <div style={{ marginTop:"28px", paddingTop:"24px", borderTop:"1px solid rgba(200,168,130,0.1)" }}>
+      {messages.length>0&&(
+        <div style={{ display:"flex", flexDirection:"column", gap:"18px", marginBottom:"24px" }}>
+          {messages.map((msg,i)=>msg.role==="user"?(
+            <div key={i} style={{ display:"flex", justifyContent:"flex-end" }}>
+              <p style={{ fontFamily:F.body, fontSize:"14px", color:C.textDim, lineHeight:"1.75", fontStyle:"italic", maxWidth:"88%", margin:0, textAlign:"right" }}>&#8220;{msg.content}&#8221;</p>
+            </div>
+          ):(
+            <div key={i} style={{ background:"rgba(200,168,130,0.05)", border:"1px solid rgba(200,168,130,0.14)", borderRadius:"16px", padding:"18px 20px" }}>
+              {msg.content.split("\n").filter(p=>p.trim().length>2).map((para,j,arr)=>{
+                const isLast=j===arr.length-1&&arr.length>1;
+                return <p key={j} style={{ fontFamily:F.body, fontSize:"14px", color:isLast?`${C.gold}EE`:"rgba(245,239,230,0.88)", lineHeight:"1.9", fontStyle:isLast?"italic":"normal", margin:j===0?0:"12px 0 0", ...(isLast?{paddingTop:"12px",borderTop:"1px solid rgba(200,168,130,0.1)"}:{}) }}>{renderWithItalics(para)}</p>;
+              })}
+            </div>
+          ))}
+        </div>
+      )}
+      <div style={{ display:"flex", gap:"10px", alignItems:"flex-end" }}>
+        <textarea value={text} onChange={e=>setText(e.target.value)} onKeyDown={e=>{ if(e.key==="Enter"&&!e.shiftKey){ e.preventDefault(); handleSend(); } }} placeholder="Reply, push back, or ask a follow-up…" disabled={sending} rows={2} style={{ flex:1, background:"rgba(245,239,230,0.03)", border:"1px solid rgba(200,168,130,0.2)", borderRadius:"12px", padding:"12px 14px", color:C.text, fontFamily:F.body, fontSize:"14px", lineHeight:"1.7", outline:"none", resize:"none", boxSizing:"border-box", transition:"border-color 0.2s", opacity:sending?0.6:1 }} onFocus={e=>e.target.style.borderColor="rgba(200,168,130,0.5)"} onBlur={e=>e.target.style.borderColor="rgba(200,168,130,0.2)"}/>
+        <button onClick={handleSend} disabled={!text.trim()||sending} style={{ background:text.trim()&&!sending?C.gold:"rgba(200,168,130,0.15)", border:"none", borderRadius:"10px", width:"40px", height:"40px", display:"flex", alignItems:"center", justifyContent:"center", cursor:text.trim()&&!sending?"pointer":"default", color:text.trim()&&!sending?"#1a1510":C.textFaint, fontSize:"16px", flexShrink:0, transition:"all 0.2s", alignSelf:"center" }}>→</button>
+      </div>
+      {sending&&<p style={{ fontFamily:F.body, fontSize:"12px", color:C.textFaint, fontStyle:"italic", marginTop:"10px" }}>She’s sitting with what you said…</p>}
+    </div>
+  );
+}
+
+function renderWithItalics(text) {
+  if (!text || typeof text !== "string" || !text.includes("*")) return text;
+  const parts = text.split(/(\*[^*\n]+\*)/g);
+  return parts.map((part, i) =>
+    part.startsWith("*") && part.endsWith("*")
+      ? <em key={i}>{part.slice(1, -1)}</em>
+      : part
+  );
+}
+
+// ─── Journal ─────────────────────────────────────────────────────────────────
+
+function JournalScreen({ onBack, onTweak }) {
+  const [entries,setEntries]=useState([]);
+  const [loading,setLoading]=useState(true);
+  const [selected,setSelected]=useState(null);
+  const [editBody,setEditBody]=useState("");
+  const [saving,setSaving]=useState(false);
+  const [savedMsg,setSavedMsg]=useState("");
+  const [showHistory,setShowHistory]=useState(false);
+  const [newMode,setNewMode]=useState(false);
+  const [newBody,setNewBody]=useState("");
+  const [savingNew,setSavingNew]=useState(false);
+  const [localMessages,setLocalMessages]=useState([]);
+  const [sendingReply,setSendingReply]=useState(false);
+
+  useEffect(()=>{ loadEntries(); },[]);
+  useEffect(()=>{ setLocalMessages(Array.isArray(selected?.messages)?selected.messages:[]); },[selected?.id]);
+
+  async function loadEntries() {
+    setLoading(true);
+    try { const r=await callJournal("list",{}); setEntries((r&&r.entries)||[]); }
+    catch(e) { setEntries([]); }
+    setLoading(false);
+  }
+
+  function openEntry(entry) {
+    setSelected(entry); setEditBody(entry.body||""); setShowHistory(false); setSavedMsg("");
+  }
+
+  async function saveEdit() {
+    if (!selected||saving) return;
+    setSaving(true);
+    try {
+      const r=await callJournal("update",{ entry_id:selected.id, entry_body:editBody });
+      const newVer={ id:(r&&r.version&&r.version.id)||Date.now()+"", saved_at:new Date().toISOString(), body:editBody, source:"manual" };
+      const patch=e=>e.id===selected.id?{...e, body:editBody, journal_entry_versions:[newVer,...(e.journal_entry_versions||[])]}:e;
+      setEntries(prev=>prev.map(patch));
+      setSelected(prev=>patch(prev));
+      setSavedMsg("Saved ❆"); setTimeout(()=>setSavedMsg(""),2500);
+    } catch(e) { setSavedMsg("Couldn’t save. Try again."); }
+    setSaving(false);
+  }
+
+  async function deleteEntry() {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await callJournal("delete",{ entry_id:selected.id });
+      setEntries(prev=>prev.filter(e=>e.id!==selected.id));
+      setSelected(null);
+    } catch(e) { setSavedMsg("Couldn’t delete."); }
+    setSaving(false);
+  }
+
+  async function saveNew() {
+    if (!newBody.trim()||savingNew) return;
+    setSavingNew(true);
+    try {
+      const r=await callJournal("save",{ entry_body:newBody, source:"manual" });
+      if (r&&r.entry) {
+        const entry={...r.entry, journal_entry_versions:[]};
+        setEntries(prev=>[entry,...prev]);
+        setNewMode(false); setNewBody(""); openEntry(entry);
+      }
+    } catch(e) {}
+    setSavingNew(false);
+  }
+
+  async function handleJournalSend(userText) {
+    if (!selected) return;
+    setSendingReply(true);
+    const aiText=(selected.ai_response_v2||selected.ai_response||"");
+    const claudeMessages=[
+      {role:"user",content:`You are her higher self — the version that already did the inner work. You are continuing a conversation about a past reflection.\n\nRULES: Mirror her emotional language. Be specific, intimate, honest. Push back if she deflects. Short paragraphs, conversational. Never generic.\n${selected.situation?`HER SITUATION: "${selected.situation}"\n`:""}`},
+      {role:"assistant",content:aiText},
+      ...localMessages,
+      {role:"user",content:userText}
+    ];
+    const withUser=[...localMessages,{role:"user",content:userText}];
+    setLocalMessages(withUser);
+    try {
+      const res=await callClaude(claudeMessages,500);
+      const reply=res?.content?.map(c=>c.text||"").join("").trim()||"";
+      if (reply) {
+        const withBoth=[...withUser,{role:"assistant",content:reply}];
+        setLocalMessages(withBoth);
+        try { callJournal("append_messages",{entry_id:selected.id,messages:[{role:"user",content:userText},{role:"assistant",content:reply}]}); } catch(e){}
+      }
+    } catch(e) {}
+    setSendingReply(false);
+  }
+
+  if (loading) return (
+    <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", minHeight:"100vh", padding:"40px" }}>
+      <div style={{ width:"28px", height:"28px", borderRadius:"50%", border:"1.5px solid transparent", borderTopColor:C.gold, animation:"spin 1s linear infinite", marginBottom:"16px" }}/>
+      <p style={{ fontFamily:F.display, fontSize:"15px", color:C.textFaint, fontStyle:"italic" }}>Loading your journal…</p>
+    </div>
+  );
+
+  // ── Detail view ───────────────────────────────────────────────────────────────
+  if (selected) {
+    const feelingLabel=selected.feeling?(FEELINGS.find(f=>f.id===selected.feeling)||{}).label:null;
+    const dateStr=new Date(selected.created_at).toLocaleDateString("en-US",{ month:"long", day:"numeric", year:"numeric" });
+    const versions=selected.journal_entry_versions||[];
+    const aiParas=selected.ai_response?selected.ai_response.split("\n").filter(p=>p.trim().length>3):[];
+    const aiCloser=aiParas.length>1?aiParas[aiParas.length-1]:null;
+    const aiBody=aiCloser?aiParas.slice(0,-1):aiParas;
+    const aiParasV2=selected.ai_response_v2?selected.ai_response_v2.split("\n").filter(p=>p.trim().length>3):[];
+    const aiCloserV2=aiParasV2.length>1?aiParasV2[aiParasV2.length-1]:null;
+    const aiBodyV2=aiCloserV2?aiParasV2.slice(0,-1):aiParasV2;
+    const hasDeepDive=aiParasV2.length>0;
+
+    return (
+      <div style={{ padding:"40px 24px 60px", maxWidth:"440px", margin:"0 auto" }}>
+        <Fade>
+          <div style={{ display:"flex", alignItems:"center", gap:"10px", marginBottom:"24px" }}>
+            <button onClick={()=>setSelected(null)} style={{ background:"none", border:"none", color:C.gold, fontFamily:F.body, fontSize:"13px", cursor:"pointer", padding:0 }}>← Journal</button>
+            <span style={{ color:C.textFaint, fontSize:"12px" }}>/</span>
+            <span style={{ fontFamily:F.body, fontSize:"12px", color:C.textFaint }}>{dateStr}</span>
+          </div>
+
+          <div style={{ display:"flex", gap:"8px", flexWrap:"wrap", marginBottom:"18px" }}>
+            {feelingLabel&&<Tag color={C.gold}>{feelingLabel}</Tag>}
+            {selected.situation&&<Tag color={C.textFaint}>Session entry</Tag>}
+            {!selected.situation&&<Tag color={`${C.gold}88`}>Standalone reflection</Tag>}
+          </div>
+
+          {selected.situation&&(
+            <div style={{ background:"rgba(245,239,230,0.02)", border:"1px solid rgba(200,168,130,0.14)", borderRadius:"12px", padding:"14px 16px", marginBottom:"16px" }}>
+              <p style={{ fontFamily:F.body, fontSize:"10px", color:`${C.gold}88`, letterSpacing:"1.5px", textTransform:"uppercase", marginBottom:"7px" }}>She was stuck on</p>
+              <p style={{ fontFamily:F.body, fontSize:"14px", color:C.textDim, lineHeight:"1.75", margin:"0 0 10px", fontStyle:"italic" }}>"{selected.situation}"</p>
+              {onTweak&&<button onClick={()=>onTweak({situation:selected.situation,feeling:selected.feeling})} style={{ background:"none", border:"none", color:`${C.gold}88`, fontFamily:F.body, fontSize:"12px", cursor:"pointer", textDecoration:"underline", padding:0 }}>Tweak what you shared & ask again</button>}
+            </div>
+          )}
+
+          {selected.ai_response&&aiBody.length>0&&(
+            <div style={{ background:"rgba(200,168,130,0.05)", border:"1px solid rgba(200,168,130,0.15)", borderRadius:"18px", padding:"22px", marginBottom:"16px" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:"8px", marginBottom:"14px" }}>
+                <div style={{ width:"28px", height:"28px", borderRadius:"50%", border:`1px solid ${C.gold}`, display:"flex", alignItems:"center", justifyContent:"center", fontSize:"12px", flexShrink:0 }}>❆</div>
+                <p style={{ fontFamily:F.display, fontSize:"13px", color:C.textFaint, margin:0, fontStyle:"italic" }}>{hasDeepDive?"Initial insight":"Her higher self"}</p>
+              </div>
+              {aiBody.map((para,i)=>(
+                <p key={i} style={{ fontFamily:F.body, fontSize:"14px", color:"rgba(245,239,230,0.88)", lineHeight:"1.9", margin:i===0?"0 0 14px":"14px 0 0" }}>{renderWithItalics(para)}</p>
+              ))}
+              {aiCloser&&(
+                <p style={{ fontFamily:F.body, fontSize:"14px", color:`${C.gold}EE`, lineHeight:"1.8", fontStyle:"italic", marginTop:"14px", paddingTop:"12px", borderTop:"1px solid rgba(200,168,130,0.12)" }}>{renderWithItalics(aiCloser)}</p>
+              )}
+            </div>
+          )}
+          {hasDeepDive&&(
+            <div style={{ background:"rgba(200,168,130,0.05)", border:"1px solid rgba(200,168,130,0.15)", borderRadius:"18px", padding:"22px", marginBottom:"16px" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:"8px", marginBottom:"14px" }}>
+                <div style={{ width:"28px", height:"28px", borderRadius:"50%", border:`1px solid ${C.gold}`, display:"flex", alignItems:"center", justifyContent:"center", fontSize:"12px", flexShrink:0 }}>✦</div>
+                <p style={{ fontFamily:F.display, fontSize:"13px", color:C.textFaint, margin:0, fontStyle:"italic" }}>Going deeper</p>
+              </div>
+              {aiBodyV2.map((para,i)=>(
+                <p key={i} style={{ fontFamily:F.body, fontSize:"14px", color:"rgba(245,239,230,0.88)", lineHeight:"1.9", margin:i===0?"0 0 14px":"14px 0 0" }}>{renderWithItalics(para)}</p>
+              ))}
+              {aiCloserV2&&(
+                <p style={{ fontFamily:F.body, fontSize:"14px", color:`${C.gold}EE`, lineHeight:"1.8", fontStyle:"italic", marginTop:"14px", paddingTop:"12px", borderTop:"1px solid rgba(200,168,130,0.12)" }}>{renderWithItalics(aiCloserV2)}</p>
+              )}
+            </div>
+          )}
+
+          {(selected.ai_response||selected.ai_response_v2)&&(
+            <FollowUpThread messages={localMessages} onSend={handleJournalSend} sending={sendingReply}/>
+          )}
+
+          <div style={{ marginTop:"28px", marginBottom:"12px" }}>
+            <label style={{ display:"block", fontFamily:F.body, fontSize:"10px", color:`${C.gold}99`, letterSpacing:"1.5px", textTransform:"uppercase", marginBottom:"8px" }}>Your reflection</label>
+            <textarea value={editBody} onChange={e=>setEditBody(e.target.value)} placeholder="Write whatever this brought up for you…" style={{ width:"100%", background:"rgba(245,239,230,0.03)", border:"1px solid rgba(200,168,130,0.2)", borderRadius:"12px", padding:"14px 16px", color:C.text, fontFamily:F.body, fontSize:"14px", lineHeight:"1.8", outline:"none", resize:"none", minHeight:"120px", boxSizing:"border-box" }} onFocus={e=>e.target.style.borderColor="rgba(200,168,130,0.5)"} onBlur={e=>e.target.style.borderColor="rgba(200,168,130,0.2)"}/>
+          </div>
+          <div style={{ display:"flex", alignItems:"center", gap:"12px", marginBottom:"20px" }}>
+            <GoldBtn onClick={saveEdit} disabled={saving||editBody===(selected.body||"")}>{saving?"Saving…":"Save reflection"}</GoldBtn>
+            {savedMsg&&<span style={{ fontFamily:F.body, fontSize:"12px", color:savedMsg.startsWith("Saved")?C.gold:C.red, flexShrink:0 }}>{savedMsg}</span>}
+          </div>
+
+          {versions.length>0&&(
+            <div style={{ marginBottom:"20px" }}>
+              <button onClick={()=>setShowHistory(h=>!h)} style={{ background:"none", border:"none", color:`${C.gold}88`, fontFamily:F.body, fontSize:"12px", cursor:"pointer", textDecoration:"underline", padding:0 }}>
+                {showHistory?"Hide":`What you wrote before (${versions.length})`}
+              </button>
+              {showHistory&&(
+                <div style={{ marginTop:"12px", display:"flex", flexDirection:"column", gap:"12px" }}>
+                  {versions.map((v,i)=>{
+                    const d=new Date(v.saved_at);
+                    const vDate=d.toLocaleDateString("en-US",{ month:"long", day:"numeric", year:"numeric" })+" at "+d.toLocaleTimeString("en-US",{ hour:"numeric", minute:"2-digit" });
+                    return (
+                      <div key={v.id} style={{ borderLeft:`2px solid rgba(200,168,130,${i===0?0.5:0.18})`, paddingLeft:"14px" }}>
+                        <span style={{ fontFamily:F.body, fontSize:"10px", color:i===0?`${C.gold}99`:C.textFaint, letterSpacing:"0.5px", display:"block", marginBottom:"6px" }}>{vDate}</span>
+                        <p style={{ fontFamily:F.body, fontSize:"13px", color:C.textDim, lineHeight:"1.75", margin:0, fontStyle:"italic" }}>{v.body||"—"}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          <button onClick={deleteEntry} disabled={saving} style={{ background:"none", border:"none", color:"rgba(200,90,90,0.4)", fontFamily:F.body, fontSize:"11px", cursor:"pointer", textDecoration:"underline", padding:0 }}>Delete this entry</button>
+        </Fade>
+      </div>
+    );
+  }
+
+  // ── List view ─────────────────────────────────────────────────────────────────
+  return (
+    <div style={{ padding:"40px 24px 60px", maxWidth:"440px", margin:"0 auto" }}>
+      <Fade>
+        <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", marginBottom:"6px" }}>
+          <div>
+            <div style={{ fontSize:"20px", marginBottom:"6px" }}>❆</div>
+            <h2 style={{ fontFamily:F.display, fontSize:"26px", fontWeight:"400", color:C.text, margin:0 }}>Your Journal</h2>
+          </div>
+          <button onClick={onBack} style={{ background:"none", border:"none", color:`${C.gold}88`, fontFamily:F.body, fontSize:"12px", cursor:"pointer", textDecoration:"underline" }}>← Home</button>
+        </div>
+        <p style={{ fontFamily:F.body, fontSize:"13px", color:C.textFaint, lineHeight:"1.7", marginBottom:"28px" }}>Every conversation. Every insight. Yours to keep.</p>
+
+        {!newMode?(
+          <button onClick={()=>setNewMode(true)} style={{ display:"flex", alignItems:"center", gap:"9px", width:"100%", background:"rgba(200,168,130,0.05)", border:"1px dashed rgba(200,168,130,0.3)", borderRadius:"12px", padding:"13px 16px", color:C.textDim, fontFamily:F.body, fontSize:"13px", cursor:"pointer", marginBottom:"20px", textAlign:"left" }}>
+            <span style={{ color:C.gold, fontSize:"16px" }}>+</span> Write a new reflection
+          </button>
+        ):(
+          <div style={{ marginBottom:"20px" }}>
+            <textarea value={newBody} onChange={e=>setNewBody(e.target.value)} placeholder="What are you sitting with today…" autoFocus style={{ width:"100%", background:"rgba(245,239,230,0.03)", border:"1px solid rgba(200,168,130,0.3)", borderRadius:"12px", padding:"14px 16px", color:C.text, fontFamily:F.body, fontSize:"14px", lineHeight:"1.8", outline:"none", resize:"none", minHeight:"110px", boxSizing:"border-box", marginBottom:"10px" }}/>
+            <div style={{ display:"flex", gap:"8px" }}>
+              <GoldBtn onClick={saveNew} disabled={!newBody.trim()||savingNew}>{savingNew?"Saving…":"Save entry"}</GoldBtn>
+              <GoldBtn onClick={()=>{ setNewMode(false); setNewBody(""); }} outline>Cancel</GoldBtn>
+            </div>
+          </div>
+        )}
+
+        {entries.length===0?(
+          <div style={{ textAlign:"center", padding:"40px 0" }}>
+            <p style={{ fontFamily:F.display, fontSize:"16px", color:C.textFaint, fontStyle:"italic" }}>Your entries will appear here.</p>
+            <p style={{ fontFamily:F.body, fontSize:"13px", color:C.textFaint, marginTop:"6px", lineHeight:"1.7" }}>Complete a session or write a reflection above to get started.</p>
+          </div>
+        ):(
+          <div style={{ display:"flex", flexDirection:"column", gap:"10px" }}>
+            {entries.map(entry=>{
+              const dateStr=new Date(entry.created_at).toLocaleDateString("en-US",{ month:"short", day:"numeric", year:"numeric" });
+              const feelingLabel=entry.feeling?(FEELINGS.find(f=>f.id===entry.feeling)||{}).label:null;
+              const preview=entry.body?entry.body.slice(0,120)+(entry.body.length>120?"…":""):(entry.situation?entry.situation.slice(0,100)+(entry.situation.length>100?"…":""):"");
+              const vCount=(entry.journal_entry_versions||[]).length;
+              return (
+                <button key={entry.id} onClick={()=>openEntry(entry)} style={{ background:"rgba(245,239,230,0.02)", border:"1px solid rgba(200,168,130,0.16)", borderRadius:"14px", padding:"16px 18px", cursor:"pointer", textAlign:"left", width:"100%", transition:"border-color 0.18s" }} onMouseEnter={e=>e.currentTarget.style.borderColor="rgba(200,168,130,0.4)"} onMouseLeave={e=>e.currentTarget.style.borderColor="rgba(200,168,130,0.16)"}>
+                  <div style={{ display:"flex", justifyContent:"space-between", alignItems:"flex-start", marginBottom:"6px" }}>
+                    <span style={{ fontFamily:F.body, fontSize:"11px", color:C.textFaint }}>{dateStr}</span>
+                    <div style={{ display:"flex", gap:"6px", alignItems:"center" }}>
+                      {feelingLabel&&<span style={{ fontFamily:F.body, fontSize:"10px", color:`${C.gold}99`, background:"rgba(200,168,130,0.1)", borderRadius:"100px", padding:"2px 8px" }}>{feelingLabel}</span>}
+                      {vCount>0&&<span style={{ fontFamily:F.body, fontSize:"10px", color:C.textFaint }}>{vCount} {vCount===1?"edit":"edits"}</span>}
+                    </div>
+                  </div>
+                  {preview?<p style={{ fontFamily:F.body, fontSize:"13px", color:C.textDim, lineHeight:"1.65", margin:0, fontStyle:entry.body?"normal":"italic" }}>{preview}</p>:<p style={{ fontFamily:F.body, fontSize:"13px", color:C.textFaint, margin:0, fontStyle:"italic" }}>Session entry — tap to open</p>}
+                  {entry.ai_response&&(
+                    <div style={{ marginTop:"6px", display:"flex", alignItems:"center", gap:"8px" }}>
+                      <span style={{ fontSize:"10px", color:C.gold }}>❆</span>
+                      <span style={{ fontFamily:F.body, fontSize:"10px", color:`${C.gold}88` }}>Includes AI insight</span>
+                      {(entry.ai_response_v2||(Array.isArray(entry.messages)&&entry.messages.length>0))&&<span style={{ fontFamily:F.body, fontSize:"10px", color:`${C.gold}BB`, background:"rgba(200,168,130,0.12)", borderRadius:"100px", padding:"2px 8px" }}>Deep dive</span>}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </Fade>
+    </div>
+  );
+}
+
 // ─── V1: Instant Relief ───────────────────────────────────────────────────────
 
 function V1Welcome({ onStart }) {
@@ -479,10 +826,10 @@ function V1Welcome({ onStart }) {
   );
 }
 
-function V1Input({ onContinue, onCancelSubscription }) {
+function V1Input({ onContinue, onCancelSubscription, initialSituation, initialFeeling }) {
   const remembered = loadUser();
   const [name,setName]=useState(remembered?remembered.name:""); const [email,setEmail]=useState(remembered?remembered.email:"");
-  const [situation,setSituation]=useState(""); const [feeling,setFeeling]=useState(null);
+  const [situation,setSituation]=useState(initialSituation||""); const [feeling,setFeeling]=useState(initialFeeling||null);
   const rememberedDiscovery = loadDiscoverySource();
   const [discoverySource,setDiscoverySource]=useState(rememberedDiscovery);
   const [editId,setEditId]=useState(!remembered); // show name/email fields only for new visitors
@@ -551,12 +898,16 @@ function V1Input({ onContinue, onCancelSubscription }) {
   );
 }
 
-function V1Response({ data, onUpgrade, onRestart }) {
+function V1Response({ data, onUpgrade, onRestart, onEntrySaved }) {
   const [resp,setResp]=useState(null); const [loading,setLoading]=useState(true); const [vis,setVis]=useState(false);
   const [isSubscriber,setIsSubscriber]=useState(false);
   // Gates rendering so the CTA copy never flashes the wrong version while the
   // access check is still in flight. Defaults true when the paywall is off.
   const [accessChecked,setAccessChecked]=useState(!PAYWALL_ENABLED);
+  const [messages,setMessages]=useState([]); const [sending,setSending]=useState(false);
+  const [entryId,setEntryId]=useState(null);
+  const entryIdRef=useRef(null);
+  const memCtxRef=useRef("");
 
   // If they already have an active trial/subscription, the CTA copy shouldn't
   // pitch them on creating an account / starting a trial they already have.
@@ -583,7 +934,12 @@ function V1Response({ data, onUpgrade, onRestart }) {
     const local = buildInstantResponse(data.name, data.situation, data.feeling);
     const feelingLabel = data.feeling ? FEELINGS.find(f=>f.id===data.feeling)?.label : "not specified";
 
-    const prompt = `You are ${data.name}'s higher self.
+    (async () => {
+      const memory = await fetchJournalMemory();
+      const memCtx = buildMemoryContext(memory);
+      memCtxRef.current = memCtx;
+
+      const prompt = `You are ${data.name}'s higher self.
 
 BEFORE WRITING: Identify the PRIMARY emotional driver in what she shared:
 - GUILT: feels selfish choosing herself, "bad mom," "letting people down"
@@ -599,29 +955,41 @@ RULES:
 - NEVER: healing / journey / trust the process / you've got this / perfectionism / discipline (unless she showed it)
 - Do NOT be abstract or vague
 - Slightly confronting but safe
-
+${memCtx}
 HER NAME: ${data.name}
 STUCK ON: "${data.situation}"
 EMOTIONAL SIGNAL: ${feelingLabel}
 
-STRUCTURE — 3 short paragraphs:
+STRUCTURE — 3 paragraphs, each 2–4 sentences max. Leave a blank line between each. No paragraph longer than 4 lines on mobile.
 ¶1 — MIRROR: Start with the exact emotional thoughts already in her head. Her language. Her name. She reads this and goes "...yes, exactly that."
 ¶2 — REVEAL: One layer deeper into that SAME emotion. What specific moment does this show up? What is she actually protecting herself from? "You keep saying [X] — but that's not the real fear. The real fear is [specific emotional truth]."
 ¶3 — ONE MOVE: One action tied to a real recognizable moment. End with one sentence she'd screenshot.
 
-SHORT. CONVERSATIONAL. NO HEADERS. NO BULLETS.`;
+CONVERSATIONAL. NO HEADERS. NO BULLETS. SHORT PUNCHY PARAGRAPHS.`;
 
-    callClaude([{role:"user",content:prompt}], 600)
-    .then(d=>{
-      const text=d?.content?.map(c=>c.text||"").join("").trim();
-      if(text&&text.length>100){
-        const paras=text.split("\n").filter(p=>p.trim().length>3);
-        const closer=paras.pop();
-        setResp({...local,aiBody:paras.join("\n\n"),aiCloser:closer,isAI:true});
-      } else { setResp(local); }
+      try {
+        const d = await callClaude([{role:"user",content:prompt}], 650);
+        const text = d?.content?.map(c=>c.text||"").join("").trim();
+        if (text&&text.length>100) {
+          const paras = text.split("\n").filter(p=>p.trim().length>3);
+          const closer = paras.pop();
+          setResp({...local,aiBody:paras.join("\n\n"),aiCloser:closer,isAI:true});
+          // Auto-save to journal for logged-in subscribers (best-effort, never blocks)
+          try {
+            const token = await authToken();
+            if (token) {
+              const r = await callJournal("save",{
+                situation: data.situation, feeling: data.feeling,
+                ai_response: paras.join("\n\n")+(closer?"\n\n"+closer:""),
+                entry_body:"", source:"auto"
+              });
+              if (r&&r.entry&&r.entry.id) { setEntryId(r.entry.id); entryIdRef.current=r.entry.id; if (onEntrySaved) onEntrySaved(r.entry.id); }
+            }
+          } catch(e) {}
+        } else { setResp(local); }
+      } catch(e) { setResp(local); }
       setLoading(false); setTimeout(()=>setVis(true),100);
-    })
-    .catch(()=>{ setResp(local); setLoading(false); setTimeout(()=>setVis(true),100); });
+    })();
   },[]);
 
   if(loading || !accessChecked) return (
@@ -634,6 +1002,30 @@ SHORT. CONVERSATIONAL. NO HEADERS. NO BULLETS.`;
   const body = resp?.isAI ? resp.aiBody : resp?.opening;
   const closer = resp?.isAI ? resp.aiCloser : null;
   const patColor = resp?.patternColor || C.gold;
+
+  async function handleSendV1(userText) {
+    setSending(true);
+    const aiText=(resp?.aiBody||"")+(resp?.aiCloser?"\n\n"+resp.aiCloser:"");
+    const feelingLabel=data.feeling?((FEELINGS.find(f=>f.id===data.feeling)||{}).label||"just stuck"):"just stuck";
+    const claudeMessages=[
+      {role:"user",content:`You are ${data.name}'s higher self — the version of her that already did the inner work. You are continuing a conversation.\n\nRULES: Mirror her emotional language. Be specific, intimate, honest. Push back if she deflects. Short paragraphs, conversational. Never generic.\n${memCtxRef.current}HER SITUATION: "${data.situation}"\nEMOTIONAL SIGNAL: ${feelingLabel}`},
+      {role:"assistant",content:aiText},
+      ...messages,
+      {role:"user",content:userText}
+    ];
+    const withUser=[...messages,{role:"user",content:userText}];
+    setMessages(withUser);
+    try {
+      const r=await callClaude(claudeMessages,500);
+      const reply=r?.content?.map(c=>c.text||"").join("").trim()||"";
+      if (reply) {
+        const withBoth=[...withUser,{role:"assistant",content:reply}];
+        setMessages(withBoth);
+        if (entryIdRef.current) try { callJournal("append_messages",{entry_id:entryIdRef.current,messages:[{role:"user",content:userText},{role:"assistant",content:reply}]}); } catch(e){}
+      }
+    } catch(e) {}
+    setSending(false);
+  }
 
   return (
     <div style={{ padding:"40px 24px", maxWidth:"440px", margin:"0 auto" }}>
@@ -649,9 +1041,9 @@ SHORT. CONVERSATIONAL. NO HEADERS. NO BULLETS.`;
         <div style={{ background:"rgba(200,168,130,0.05)", border:"1px solid rgba(200,168,130,0.15)", borderRadius:"18px", padding:"22px", marginBottom:"14px" }}>
           {body&&body.split("\n").filter(p=>p.trim().length>3).map((para,i,arr)=>{
             const isLast = !resp?.isAI && i===arr.length-1;
-            return <p key={i} style={{ fontFamily:F.body, fontSize:"15px", color:isLast?`${C.gold}EE`:"rgba(245,239,230,0.9)", lineHeight:"1.9", fontStyle:isLast?"italic":"normal", margin:i===0?"0 0 18px":"18px 0 0", paddingTop:isLast?"16px":0, borderTop:isLast?`1px solid rgba(200,168,130,0.12)`:"none" }}>{para}</p>;
+            return <p key={i} style={{ fontFamily:F.body, fontSize:"15px", color:isLast?`${C.gold}EE`:"rgba(245,239,230,0.9)", lineHeight:"1.9", fontStyle:isLast?"italic":"normal", margin:i===0?"0 0 18px":"18px 0 0", paddingTop:isLast?"16px":0, borderTop:isLast?`1px solid rgba(200,168,130,0.12)`:"none" }}>{renderWithItalics(para)}</p>;
           })}
-          {closer&&<p style={{ fontFamily:F.body, fontSize:"15px", color:`${C.gold}EE`, lineHeight:"1.8", fontStyle:"italic", marginTop:"18px", paddingTop:"16px", borderTop:"1px solid rgba(200,168,130,0.12)" }}>{closer}</p>}
+          {closer&&<p style={{ fontFamily:F.body, fontSize:"15px", color:`${C.gold}EE`, lineHeight:"1.8", fontStyle:"italic", marginTop:"18px", paddingTop:"16px", borderTop:"1px solid rgba(200,168,130,0.12)" }}>{renderWithItalics(closer)}</p>}
         </div>
 
         {resp?.callout&&(
@@ -668,19 +1060,24 @@ SHORT. CONVERSATIONAL. NO HEADERS. NO BULLETS.`;
           <span style={{color:`${C.gold}66`}}>It's to get to a point where you don't need it.</span>
         </p>
 
+        {isSubscriber && resp?.isAI && (
+          <FollowUpThread messages={messages} onSend={handleSendV1} sending={sending}/>
+        )}
+
         <div style={{ background:"rgba(200,168,130,0.07)", border:"1px solid rgba(200,168,130,0.22)", borderRadius:"16px", padding:"20px", marginBottom:"12px" }}>
           {isSubscriber ? (
             <>
               <p style={{ fontFamily:F.display, fontSize:"15px", color:C.text, marginBottom:"8px", lineHeight:"1.3" }}>Ready to go deeper?</p>
-              <p style={{ fontFamily:F.body, fontSize:"13px", color:C.textDim, lineHeight:"1.7", marginBottom:"16px" }}>Continue the conversation — this is included with your membership.</p>
-              <GoldBtn onClick={onUpgrade}>Continue the Conversation →</GoldBtn>
+              <p style={{ fontFamily:F.body, fontSize:"13px", color:C.textDim, lineHeight:"1.7", marginBottom:"16px" }}>Uncover the pattern behind what's keeping you stuck — this is included with your membership.</p>
+              <GoldBtn onClick={onUpgrade}>Go Deeper: Uncover the Pattern →</GoldBtn>
             </>
           ) : (
             <>
               <p style={{ fontFamily:F.display, fontSize:"15px", color:C.text, marginBottom:"8px", lineHeight:"1.3" }}>If this helped you hear yourself more clearly...</p>
-              <p style={{ fontFamily:F.body, fontSize:"13px", color:C.textDim, lineHeight:"1.7", marginBottom:"16px" }}>The first conversation is often just the beginning. Create your account to continue the conversation.</p>
-              <GoldBtn onClick={onUpgrade}>Continue the Conversation →</GoldBtn>
-              <p style={{ fontFamily:F.body, fontSize:"11px", color:C.textFaint, textAlign:"center", marginTop:"10px" }}>Your 7-day free trial begins after you create your account.<br/>$7.99/month after your trial · cancel anytime.</p>
+              <p style={{ fontFamily:F.body, fontSize:"13px", color:C.textDim, lineHeight:"1.7", marginBottom:"16px" }}>The initial insight is just the surface. Create your account to uncover the pattern behind what's keeping you stuck.</p>
+              <GoldBtn onClick={onUpgrade}>Go Deeper: Uncover the Pattern →</GoldBtn>
+              <p style={{ fontFamily:F.body, fontSize:"11px", color:C.textFaint, textAlign:"center", marginTop:"10px" }}>Your 7-day free trial begins after you create your account ($7.99/mo after · cancel anytime) — or sign in below if you already subscribed.</p>
+              <button onClick={onUpgrade} style={{ background:"none", border:"none", color:`${C.gold}99`, fontFamily:F.body, fontSize:"12px", marginTop:"8px", cursor:"pointer", textDecoration:"underline" }}>Already subscribed? Sign in with your email</button>
             </>
           )}
         </div>
@@ -776,7 +1173,7 @@ function AuthScreen({ initialEmail, onAuthed, onBack }) {
 }
 
 // ─── Paywall (start free trial / resubscribe) ─────────────────────────────────
-function Paywall({ name, trialDays, returning, onBack }) {
+function Paywall({ name, trialDays, returning, onBack, onSignIn }) {
   const [busy,setBusy]=useState(false);
   const [err,setErr]=useState(null);
   async function subscribe() {
@@ -813,6 +1210,9 @@ function Paywall({ name, trialDays, returning, onBack }) {
           {err&&<p style={{ fontFamily:F.body, fontSize:"12px", color:C.red, marginTop:"12px" }}>{err}</p>}
         </div>
         <GoldBtn onClick={onBack} outline>← Not right now</GoldBtn>
+        {onSignIn&&(
+          <button onClick={onSignIn} style={{ background:"none", border:"none", color:`${C.gold}99`, fontFamily:F.body, fontSize:"12px", marginTop:"14px", cursor:"pointer", textDecoration:"underline" }}>Already subscribed? Sign in with your email</button>
+        )}
       </Fade>
     </div>
   );
@@ -827,7 +1227,7 @@ function V2Checking() {
   );
 }
 
-function V2App({ initData, onFinish }) {
+function V2App({ initData, onFinish, linkedEntryId }) {
   // Skip the old "unlock deeper work" gate screen — clicking the trial CTA on the
   // response screen goes straight into the login/paywall check.
   const [screen,setScreen]=useState(V2S.CHECKING);
@@ -876,7 +1276,7 @@ function V2App({ initData, onFinish }) {
 
   if(screen===V2S.AUTH) return <AuthScreen initialEmail={initData.email} onAuthed={resolveAccess} onBack={onFinish}/>;
   if(screen===V2S.CHECKING) return <V2Checking/>;
-  if(screen===V2S.PAYWALL) return <Paywall name={initData.name} trialDays={gate.trialDays} returning={gate.returning} onBack={onFinish}/>;
+  if(screen===V2S.PAYWALL) return <Paywall name={initData.name} trialDays={gate.trialDays} returning={gate.returning} onBack={onFinish} onSignIn={()=>setScreen(V2S.AUTH)}/>;
 
   if(screen===V2S.GOAL) return (
     <div style={{ padding:"48px 24px", maxWidth:"440px", margin:"0 auto" }}>
@@ -930,14 +1330,18 @@ function V2App({ initData, onFinish }) {
     </div>
   );
 
-  if(screen===V2S.COACH) return <V2Coach data={{...initData,...d}} onDone={()=>go(V2S.BREAKDOWN)}/>;
+  if(screen===V2S.COACH) return <V2Coach data={{...initData,...d}} onDone={()=>go(V2S.BREAKDOWN)} linkedEntryId={linkedEntryId}/>;
   if(screen===V2S.BREAKDOWN) return <V2Breakdown data={{...initData,...d}} onDone={()=>go(V2S.DONE)}/>;
   if(screen===V2S.DONE) return <V2Done name={initData.name} email={initData.email} onRestart={onFinish}/>;
   return null;
 }
 
-function V2Coach({ data, onDone }) {
+function V2Coach({ data, onDone, linkedEntryId }) {
   const [resp,setResp]=useState(null); const [loading,setLoading]=useState(true); const [vis,setVis]=useState(false);
+  const [messages,setMessages]=useState([]); const [sending,setSending]=useState(false);
+  const [entryId,setEntryId]=useState(linkedEntryId||null);
+  const entryIdRef=useRef(linkedEntryId||null);
+  const memCtxRef=useRef(""); const respRef=useRef(null);
   const pat = detectPatternFromSpirals(data.spirals||[]);
   const pm = PATTERN_META[pat];
 
@@ -947,50 +1351,117 @@ function V2Coach({ data, onDone }) {
     const allLimiting=[...limitingList,data.customBelief].filter(Boolean);
     const spiralList=(data.spirals||[]).map(id=>SPIRAL_CHECKS.find(s=>s.id===id)?.text).filter(Boolean);
 
-    const prompt = `You are ${data.name}'s higher self — the version that already did the inner work.
+    (async () => {
+      const memory = await fetchJournalMemory();
+      const memCtx = buildMemoryContext(memory);
+      memCtxRef.current = memCtx;
 
-STEP 1 — Identify PRIMARY emotional driver from her inputs:
+      const prompt = `You are ${data.name}'s higher self — the version that already did the inner work.
+
+THIS IS THE DEEPER LAYER — she already received the initial insight. DO NOT repeat the same script, advice, phrasing, or examples from that first response. Build on it. Go one level further.
+
+Connect these three things specifically to each other:
+1. Her North Star: "${data.goal}" — what she is actively building toward
+2. Her Spirals: ${spiralList.join("; ")||"just stuck"} — what shows up when she avoids
+3. Her Block: "${allLimiting[0]||"I'm not ready"}" — the belief that keeps her looping
+
+Show her exactly how THIS situation is testing her old pattern versus who she is becoming.
+
+EMOTIONAL DRIVER — stay in one lane:
 - GUILT: feels selfish choosing herself
-- FEAR OF JUDGMENT: afraid of being seen, holds back from posting/sharing
+- FEAR OF JUDGMENT: afraid of being seen
 - SELF-TRUST: doesn't trust herself to follow through
 - OVERWHELM: too many options, shuts down
 
-Stay in that ONE emotional lane the entire response.
-
-RULES: Mirror her emotional language first. Use specific real moments (posting content, hitting publish, recording but not uploading, starting over). NEVER: healing / journey / trust the process / you've got this. Not abstract. Not generic.
-
+RULES:
+- Mirror her language. Reference her actual spirals and block.
+- Push back gently where she is still being soft with herself.
+- NEVER: healing / journey / trust the process / you've got this. Not abstract. Not generic.
+- Every paragraph is 2–4 sentences max. Leave a blank line between each.
+${memCtx}
 NAME: ${data.name}
-GOAL: "${data.goal}"
+NORTH STAR: "${data.goal}"
 SITUATION: "${data.situation}"
 PATTERN: ${pat}
-WHAT'S SHOWING UP: ${spiralList.join("; ")||"Just stuck"}
-BELIEF: "${allLimiting[0]||"I'm not ready"}"
+SPIRALS: ${spiralList.join("; ")||"just stuck"}
+BLOCK: "${allLimiting[0]||"I'm not ready"}"
 
-5 SHORT PARAGRAPHS — no headers, no bullets:
-¶1 — MIRROR: Her exact emotional thoughts. Her name. She reads it and goes "...yes, that's exactly it."
-¶2 — REVEAL: One layer deeper into that SAME emotion. What specific moment does it show up? "You keep saying [X] — but that's not the real fear. The real fear is [specific thing tied to her situation]."
-¶3 — PATTERN AS PROTECTION: Name what it protected her from (one sentence). What it now costs her (one sentence).
-¶4 — BELIEF FLIP: Take "${allLimiting[0]||"I'm not ready"}". Identify the hidden assumption. Flip THAT assumption specifically. Vary tone — observational, direct, or grounding. Do NOT use: "you don't trust yourself" / "the only wrong choice is not choosing."
-¶5 — ONE MOVE + screenshot sentence.`;
+OUTPUT — write exactly this structure:
 
-    callClaude([{role:"user",content:prompt}], 1100)
-    .then(d2=>{
-      const text=d2?.content?.map(c=>c.text||"").join("").trim();
-      if(text&&text.length>200){
-        const paras=text.split("\n").filter(p=>p.trim().length>3);
-        const closer=paras.pop();
-        setResp({...local,aiBody:paras.join("\n\n"),aiCloser:closer,isAI:true});
-      } else { setResp(local); }
+QUOTE: [One line: what this situation just revealed about her — specific to her pattern, North Star, and situation. No quotation marks. Raw and direct.]
+
+Then these 5 paragraphs, each 2–4 sentences:
+¶1 — CONNECT: Tie her situation directly to her North Star ("${data.goal}"). Name the tension out loud: what she says she wants vs. what the pattern is making her do instead.
+¶2 — DEEPEN: What is the pattern protecting her from, specifically? Name the exact moment it shows up — reference her actual spirals. One layer beneath the surface.
+¶3 — PATTERN VS BECOMING: This moment is a test. Name exactly what the old pattern wants her to do. Then name what the version of her who already has the goal would do instead.
+¶4 — BELIEF FLIP: Take "${allLimiting[0]||"I'm not ready"}". Identify the hidden assumption. Flip it toward who she is becoming. Vary the tone — grounding or direct. Never: "you don't trust yourself" / "the only wrong choice is not choosing."
+¶5 — ONE MOVE: One action she can take today, tied to something specific in her situation. End with one sentence she would screenshot.`;
+
+      try {
+        const d2 = await callClaude([{role:"user",content:prompt}], 1200);
+        const text = d2?.content?.map(c=>c.text||"").join("").trim();
+        if (text&&text.length>200) {
+          let revealQuote = null;
+          const rawParas = text.split("\n").filter(p=>p.trim().length>3);
+          const paras = rawParas.filter(p=>{ if (/^QUOTE:/i.test(p.trim())){ revealQuote=p.replace(/^QUOTE:\s*/i,"").replace(/^"|"$/g,"").trim(); return false; } return true; });
+          const closer = paras.pop();
+          const built = {...local,aiBody:paras.join("\n\n"),aiCloser:closer,isAI:true,revealQuote};
+          setResp(built); respRef.current = built;
+          // Auto-save to journal for logged-in subscribers (best-effort)
+          try {
+            const token = await authToken();
+            if (token) {
+              const aiResp = paras.join("\n\n")+(closer?"\n\n"+closer:"");
+              if (linkedEntryId) {
+                await callJournal("update",{ entry_id:linkedEntryId, ai_response_v2:aiResp });
+                setEntryId(linkedEntryId); entryIdRef.current=linkedEntryId;
+              } else {
+                try {
+                  const sr = await callJournal("save",{
+                    situation: data.situation, feeling: data.feeling,
+                    ai_response_v2: aiResp, entry_body:"", source:"auto"
+                  });
+                  if (sr&&sr.entry&&sr.entry.id) { setEntryId(sr.entry.id); entryIdRef.current=sr.entry.id; }
+                } catch(e2) {}
+              }
+            }
+          } catch(e) {}
+        } else { setResp(local); }
+      } catch(e) { setResp(local); }
       setLoading(false); setTimeout(()=>setVis(true),150);
-    })
-    .catch(()=>{ setResp(local); setLoading(false); setTimeout(()=>setVis(true),150); });
+    })();
   },[]);
+
+  async function handleSendV2(userText) {
+    setSending(true);
+    const r=respRef.current;
+    const aiText=r?(r.aiBody||"")+(r.aiCloser?"\n\n"+r.aiCloser:""):"";
+    const claudeMessages=[
+      {role:"user",content:`You are ${data.name}'s higher self — the version of her that already did the inner work. You are continuing a deeper conversation.\n\nRULES: Mirror her emotional language. Be specific, intimate, honest. Push back if she deflects. Short paragraphs, conversational. Never generic.\n${memCtxRef.current}HER SITUATION: "${data.situation}"\nHER GOAL: "${data.goal}"`},
+      {role:"assistant",content:aiText},
+      ...messages,
+      {role:"user",content:userText}
+    ];
+    const withUser=[...messages,{role:"user",content:userText}];
+    setMessages(withUser);
+    try {
+      const res=await callClaude(claudeMessages,500);
+      const reply=res?.content?.map(c=>c.text||"").join("").trim()||"";
+      if (reply) {
+        const withBoth=[...withUser,{role:"assistant",content:reply}];
+        setMessages(withBoth);
+        const eid=entryIdRef.current;
+        if (eid) try { callJournal("append_messages",{entry_id:eid,messages:[{role:"user",content:userText},{role:"assistant",content:reply}]}); } catch(e){}
+      }
+    } catch(e) {}
+    setSending(false);
+  }
 
   return (
     <div style={{ padding:"48px 24px", maxWidth:"440px", margin:"0 auto" }}>
       <div style={{ background:`${pm.color}12`, border:`1px solid ${pm.color}38`, borderLeft:`3px solid ${pm.color}`, borderRadius:"12px", padding:"14px 16px", marginBottom:"14px" }}>
         <p style={{ fontFamily:F.body, fontSize:"10px", color:pm.color, letterSpacing:"2px", textTransform:"uppercase", marginBottom:"8px" }}>Here's what this revealed about you</p>
-        {pm.callout.split("\n").map((line,i)=>(
+        {(resp?.revealQuote||pm.callout).split("\n").map((line,i)=>(
           <p key={i} style={{ fontFamily:F.display, fontSize:"14px", color:"rgba(245,239,230,0.88)", margin:i===0?"0 0 4px":"0", lineHeight:"1.5", fontStyle:"italic" }}>{line}</p>
         ))}
       </div>
@@ -1011,10 +1482,10 @@ BELIEF: "${allLimiting[0]||"I'm not ready"}"
         <div style={{ opacity:vis?1:0, transform:vis?"none":"translateY(12px)", transition:"all 0.6s ease" }}>
           <div style={{ background:"rgba(200,168,130,0.05)", border:"1px solid rgba(200,168,130,0.15)", borderRadius:"18px", padding:"22px", marginBottom:"14px" }}>
             {(resp?.isAI?resp.aiBody:resp?.beliefFlip||"").split("\n").filter(p=>p.trim().length>3).map((para,i)=>(
-              <p key={i} style={{ fontFamily:F.body, fontSize:"15px", color:"rgba(245,239,230,0.9)", lineHeight:"1.9", margin:i===0?"0 0 18px":"18px 0 0" }}>{para}</p>
+              <p key={i} style={{ fontFamily:F.body, fontSize:"15px", color:"rgba(245,239,230,0.9)", lineHeight:"1.9", margin:i===0?"0 0 18px":"18px 0 0" }}>{renderWithItalics(para)}</p>
             ))}
             {resp?.isAI&&resp.aiCloser&&(
-              <p style={{ fontFamily:F.body, fontSize:"15px", color:`${C.gold}EE`, lineHeight:"1.8", fontStyle:"italic", marginTop:"18px", paddingTop:"16px", borderTop:"1px solid rgba(200,168,130,0.12)" }}>{resp.aiCloser}</p>
+              <p style={{ fontFamily:F.body, fontSize:"15px", color:`${C.gold}EE`, lineHeight:"1.8", fontStyle:"italic", marginTop:"18px", paddingTop:"16px", borderTop:"1px solid rgba(200,168,130,0.12)" }}>{renderWithItalics(resp.aiCloser)}</p>
             )}
           </div>
           <div style={{ background:"rgba(245,239,230,0.02)", border:"1px solid rgba(200,168,130,0.1)", borderRadius:"11px", padding:"13px 15px", marginBottom:"20px", textAlign:"center" }}>
@@ -1023,7 +1494,10 @@ BELIEF: "${allLimiting[0]||"I'm not ready"}"
               <span style={{color:`${C.gold}55`}}>That's what building self-trust looks like.</span>
             </p>
           </div>
-          <GoldBtn onClick={onDone}>Here's what this means →</GoldBtn>
+          <FollowUpThread messages={messages} onSend={handleSendV2} sending={sending}/>
+          <div style={{marginTop:"24px"}}>
+            <GoldBtn onClick={onDone}>Here's what this means →</GoldBtn>
+          </div>
         </div>
       )}
     </div>
@@ -1036,17 +1510,34 @@ function V2Breakdown({ data, onDone }) {
   const bd = buildDeepResponse(data);
   const pat = detectPatternFromSpirals(data.spirals||[]);
 
-  const fearChose = {
-    people_pleasing:["Ask everyone else what they think","Make the decision that keeps the peace","Put their comfort ahead of your clarity","Stay silent about what you actually need"],
-    overthinking:   ["Research it one more time","Wait until you feel more ready","Make a plan instead of a move","Collect more information instead of acting"],
-    abandonment:    ["Slow down right when momentum built","Find a reason this is the wrong path","Let one missed day become a full stop","Pull back right before it gets real"],
-  }[pat];
+  const spiralBulletMap = {
+    a:{ fear:"Manage everyone else's feelings instead of your own",   higher:"Name what YOU need first — before managing theirs" },
+    b:{ fear:"Stay invisible so no one can judge you",                higher:"Share it before it feels fully ready" },
+    c:{ fear:"Stay frozen and call it not knowing enough",            higher:"Take one step before certainty arrives" },
+    d:{ fear:"Ask everyone else what they'd do — and defer to them",  higher:"Make the call only you can make" },
+    e:{ fear:"Pretend you don't want what you clearly do",            higher:"Say what you actually want — out loud" },
+    f:{ fear:"Put yourself last so the guilt stays quiet",            higher:"Choose yourself without waiting for permission" },
+    g:{ fear:"Let one pause become a full stop, again",               higher:"Pick up exactly where you left off, today" },
+    h:{ fear:"Wait until you feel more ready",                        higher:"Move now with exactly what you have" },
+  };
 
-  const higherWould = {
-    people_pleasing:["Ask herself what SHE actually needs","Make the decision that honors her values","Say the true thing, even uncomfortably","Choose her own clarity over their comfort"],
-    overthinking:   ["Move with what she already has","Take one action before she feels ready","Trust the next step reveals the step after","Move, then adjust — not the other way around"],
-    abandonment:    ["Stay through the moment she usually leaves","Treat one missed day as a pause","Keep going when it stops feeling exciting","Remind herself: this is where it gets real"],
-  }[pat];
+  const selectedSpirals = (data.spirals||[]).filter(id=>spiralBulletMap[id]).slice(0,4);
+
+  const fearChose = selectedSpirals.length>=2
+    ? selectedSpirals.map(id=>spiralBulletMap[id].fear)
+    : {
+        people_pleasing:["Ask everyone else what they think","Make the decision that keeps the peace","Put their comfort ahead of your clarity","Stay silent about what you actually need"],
+        overthinking:   ["Research it one more time","Wait until you feel more ready","Make a plan instead of a move","Collect more information instead of acting"],
+        abandonment:    ["Slow down right when momentum built","Find a reason this is the wrong path","Let one missed day become a full stop","Pull back right before it gets real"],
+      }[pat];
+
+  const higherWould = selectedSpirals.length>=2
+    ? selectedSpirals.map(id=>spiralBulletMap[id].higher)
+    : {
+        people_pleasing:["Ask herself what SHE actually needs","Make the decision that honors her values","Say the true thing, even uncomfortably","Choose her own clarity over their comfort"],
+        overthinking:   ["Move with what she already has","Take one action before she feels ready","Trust the next step reveals the step after","Move, then adjust — not the other way around"],
+        abandonment:    ["Stay through the moment she usually leaves","Treat one missed day as a pause","Keep going when it stops feeling exciting","Remind herself: this is where it gets real"],
+      }[pat];
 
   return (
     <div style={{ padding:"40px 24px", maxWidth:"440px", margin:"0 auto", opacity:v?1:0, transform:v?"none":"translateY(14px)", transition:"all 0.6s ease" }}>
@@ -1201,7 +1692,7 @@ function PreviewGate({ initData, onUnlocked, onBack }) {
 
   if(screen==="checking") return <V2Checking/>;
   if(screen==="auth") return <AuthScreen initialEmail={initData.email} onAuthed={resolve} onBack={onBack}/>;
-  if(screen==="paywall") return <Paywall name={initData.name} trialDays={gate.trialDays} returning={gate.returning} onBack={onBack}/>;
+  if(screen==="paywall") return <Paywall name={initData.name} trialDays={gate.trialDays} returning={gate.returning} onBack={onBack} onSignIn={()=>setScreen("auth")}/>;
   return null;
 }
 
@@ -1343,21 +1834,30 @@ function CancelSurvey({ onBack, onDone }) {
 
 // ─── Root ─────────────────────────────────────────────────────────────────────
 
-const S = { WELCOME:"welcome", INPUT:"input", RESPONSE:"response", V2:"v2", CRISIS:"crisis", PREVIEW_GATE:"preview_gate", FOUNDING_MEMBER:"founding_member", CANCEL:"cancel" };
+const S = { WELCOME:"welcome", INPUT:"input", RESPONSE:"response", V2:"v2", CRISIS:"crisis", PREVIEW_GATE:"preview_gate", FOUNDING_MEMBER:"founding_member", CANCEL:"cancel", JOURNAL:"journal" };
 
 function App() {
   const [screen,setScreen]=useState(S.WELCOME);
   const [data,setData]=useState({});
   const [checkoutMsg,setCheckoutMsg]=useState(null);
+  const [loggedIn,setLoggedIn]=useState(false);
+  const [tweakData,setTweakData]=useState({});
+  const [v1JournalId,setV1JournalId]=useState(null);
 
-  // Handle the return from Stripe Checkout (?checkout=success|cancel).
   useEffect(()=>{
+    // Handle the return from Stripe Checkout (?checkout=success|cancel).
     const params = new URLSearchParams(window.location.search);
     const result = params.get("checkout");
     if (result==="success") { setCheckoutMsg("You're in. Welcome ✦"); if (PAYWALL_ENABLED) setScreen(S.FOUNDING_MEMBER); }
     else if (result==="cancel") setCheckoutMsg("Checkout cancelled — no charge was made.");
     if (result) window.history.replaceState({}, "", window.location.pathname);
+    // Track auth state for journal nav visibility
+    authSession().then(s=>setLoggedIn(!!s));
+    if (SB) SB.auth.onAuthStateChange((_,session)=>setLoggedIn(!!session));
   },[]);
+
+  // Hide journal nav while the user is mid-session so it doesn't distract
+  const HIDE_JOURNAL_NAV = screen===S.JOURNAL||screen===S.PREVIEW_GATE||screen===S.FOUNDING_MEMBER;
 
   return (
     <div style={{ minHeight:"100vh", background:C.bg, backgroundImage:`radial-gradient(ellipse at 15% 15%, rgba(200,168,130,0.07) 0%, transparent 55%), radial-gradient(ellipse at 85% 85%, rgba(139,110,80,0.05) 0%, transparent 55%)`, position:"relative", overflow:"hidden" }}>
@@ -1367,15 +1867,21 @@ function App() {
       {checkoutMsg&&(
         <div onClick={()=>setCheckoutMsg(null)} style={{ position:"fixed", top:"16px", left:"50%", transform:"translateX(-50%)", zIndex:10, background:"rgba(200,168,130,0.12)", border:`1px solid ${C.gold}`, borderRadius:"100px", padding:"10px 20px", color:C.text, fontFamily:F.body, fontSize:"13px", cursor:"pointer", backdropFilter:"blur(8px)" }}>{checkoutMsg}</div>
       )}
+      {loggedIn&&!HIDE_JOURNAL_NAV&&(
+        <div style={{ position:"fixed", top:"16px", right:"16px", zIndex:9 }}>
+          <button onClick={()=>setScreen(S.JOURNAL)} style={{ background:"rgba(200,168,130,0.1)", border:"1px solid rgba(200,168,130,0.3)", borderRadius:"100px", padding:"8px 16px", color:C.gold, fontFamily:F.body, fontSize:"11px", letterSpacing:"1.5px", textTransform:"uppercase", cursor:"pointer", backdropFilter:"blur(8px)" }}>Journal ✦</button>
+        </div>
+      )}
       <div style={{ position:"relative", zIndex:1 }}>
         {screen===S.WELCOME&&<V1Welcome onStart={()=>setScreen(S.INPUT)}/>}
-        {screen===S.INPUT&&<V1Input onContinue={d=>{ setData(d); saveUser(d.name, d.email); const discoveryLabel=(DISCOVERY_SOURCES.find(s=>s.id===d.discoverySource)||{}).label; subscribeToFlodesk(d.name, d.email, SEGMENT_APP, discoveryLabel?{discovered_via:discoveryLabel}:undefined); setScreen(isCrisis(d.situation)?S.CRISIS:((PAYWALL_ENABLED&&hasPreviewed())?S.PREVIEW_GATE:S.RESPONSE)); }} onCancelSubscription={()=>setScreen(S.CANCEL)}/>}
+        {screen===S.INPUT&&<V1Input onContinue={d=>{ setTweakData({}); setData(d); saveUser(d.name, d.email); const discoveryLabel=(DISCOVERY_SOURCES.find(s=>s.id===d.discoverySource)||{}).label; subscribeToFlodesk(d.name, d.email, SEGMENT_APP, discoveryLabel?{discovered_via:discoveryLabel}:undefined); setScreen(isCrisis(d.situation)?S.CRISIS:((PAYWALL_ENABLED&&hasPreviewed())?S.PREVIEW_GATE:S.RESPONSE)); }} onCancelSubscription={()=>setScreen(S.CANCEL)} initialSituation={tweakData.situation||""} initialFeeling={tweakData.feeling||null}/>}
         {screen===S.CANCEL&&<CancelSurvey onBack={()=>setScreen(S.WELCOME)} onDone={()=>setScreen(S.WELCOME)}/>}
         {screen===S.CRISIS&&<CrisisScreen onContinue={()=>setScreen(S.RESPONSE)}/>}
         {screen===S.PREVIEW_GATE&&<PreviewGate initData={data} onUnlocked={()=>setScreen(S.RESPONSE)} onBack={()=>{ setData({}); setScreen(S.WELCOME); }}/>}
-        {screen===S.RESPONSE&&<V1Response data={data} onUpgrade={()=>setScreen(S.V2)} onRestart={()=>{ setData({}); setScreen(S.WELCOME); }}/>}
-        {screen===S.V2&&<V2App initData={data} onFinish={()=>{ setData({}); setScreen(S.WELCOME); }}/>}
+        {screen===S.RESPONSE&&<V1Response data={data} onUpgrade={()=>setScreen(S.V2)} onEntrySaved={(id)=>setV1JournalId(id)} onRestart={()=>{ setData({}); setV1JournalId(null); setScreen(S.WELCOME); }}/>}
+        {screen===S.V2&&<V2App initData={data} linkedEntryId={v1JournalId} onFinish={()=>{ setData({}); setV1JournalId(null); setScreen(S.WELCOME); }}/>}
         {screen===S.FOUNDING_MEMBER&&<FoundingMemberPrompt onDone={()=>setScreen(S.WELCOME)}/>}
+        {screen===S.JOURNAL&&<JournalScreen onBack={()=>setScreen(S.WELCOME)} onTweak={({situation,feeling})=>{ setTweakData({situation,feeling}); setScreen(S.INPUT); }}/>}
       </div>
     </div>
   );
