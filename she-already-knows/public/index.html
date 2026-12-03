@@ -1914,7 +1914,7 @@ if ('serviceWorker' in navigator) {
   var deferredPrompt = null;
 
   if (isIOS) {
-    instructions.textContent = 'Open the Share menu (the box with an arrow at the bottom of your browser), then tap "Add to Home Screen."';
+    instructions.textContent = 'Tap the three dots (•••) in the bottom corner, tap Share, then select Add to Home Screen.';
     cta.textContent = 'Got it ✦';
     cta.addEventListener('click', function() { banner.style.display = 'none'; sessionStorage.setItem('pwa-banner-dismissed','1'); });
     banner.style.display = 'block';
