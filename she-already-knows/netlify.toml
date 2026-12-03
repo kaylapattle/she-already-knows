@@ -5,7 +5,15 @@
 [functions]
   node_bundler = "esbuild"
 
+[functions."send-reminders"]
+  schedule = "@hourly"
+
 [[redirects]]
   from = "/api/claude"
   to = "/.netlify/functions/claude"
+  status = 200
+
+[[redirects]]
+  from = "/api/reminders"
+  to = "/.netlify/functions/reminders"
   status = 200

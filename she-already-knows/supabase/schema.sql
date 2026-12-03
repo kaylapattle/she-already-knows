@@ -78,3 +78,41 @@ alter table journal_entries add column if not exists ai_response_v2 text;
 -- Follow-up conversation turns (user/assistant pairs) stored as a JSONB array.
 -- Format: [{"role":"user","content":"..."}, {"role":"assistant","content":"..."}, ...]
 alter table journal_entries add column if not exists messages jsonb not null default '[]'::jsonb;
+
+-- ── journal_entries base table (documented here; created manually in Supabase) ──
+-- Confirmed columns from journal.js query patterns:
+create table if not exists journal_entries (
+  id             uuid        primary key default gen_random_uuid(),
+  user_email     text        not null,
+  situation      text,
+  feeling        text,
+  ai_response    text,
+  ai_response_v2 text,
+  body           text        not null default '',
+  messages       jsonb       not null default '[]'::jsonb,
+  created_at     timestamptz not null default now(),
+  updated_at     timestamptz not null default now(),
+  deleted_at     timestamptz
+);
+alter table journal_entries enable row level security;
+
+-- ── user_events (privacy-safe retention analytics, no reflection text stored) ───
+-- Events: app_opened, reminder_sent, reminder_clicked,
+--         reflection_started, reminder_updated, reminder_paused
+create table if not exists user_events (
+  id          uuid        primary key default gen_random_uuid(),
+  user_email  text        not null,
+  event       text        not null,
+  meta        jsonb,
+  created_at  timestamptz not null default now()
+);
+alter table user_events enable row level security;
+create index if not exists user_events_email_created_idx
+  on user_events (user_email, created_at desc);
+
+-- ── reminder settings columns on subscribers ──────────────────────────────────
+alter table subscribers add column if not exists reminder_enabled   boolean  not null default false;
+alter table subscribers add column if not exists reminder_frequency text;      -- 'daily' | 'weekdays'
+alter table subscribers add column if not exists reminder_hour      smallint;  -- 0–23 in user's local tz
+alter table subscribers add column if not exists reminder_tz        text;      -- IANA tz string
+alter table subscribers add column if not exists last_reminder_at   timestamptz;

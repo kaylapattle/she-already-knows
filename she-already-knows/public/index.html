@@ -250,6 +250,19 @@ const CANCEL_REASONS = [
   { id:"other",           label:"Other" },
 ];
 
+// Rotating micro-reflection prompts (index 0–7). Index must stay in sync with
+// send-reminders.js — the email deep-links to /?prompt=N using this same array.
+const RITUAL_PROMPTS = [
+  "What has been taking up the most space in your head today?",             // 0 self-awareness
+  "Is there something you already know but keep second-guessing?",           // 1 self-trust
+  "What would you choose today if nobody else had an opinion?",              // 2 personal agency
+  "What is something you genuinely want today?",                             // 3 desire
+  "Have you agreed to anything today that you didn't actually want to do?",  // 4 pattern recognition
+  "Is there something you're avoiding because it might feel uncomfortable?", // 5 discomfort
+  "What are you looking forward to today?",                                  // 6 joy
+  "What do you realistically have the capacity for today?",                  // 7 capacity
+];
+
 const PATTERN_META = {
   people_pleasing:{
     color:"#C8A882",
@@ -1839,9 +1852,110 @@ function CancelSurvey({ onBack, onDone }) {
   );
 }
 
+// ─── Reminder Settings ────────────────────────────────────────────────────────
+
+function ReminderSettings({ onBack }) {
+  const [enabled,setEnabled]=useState(false);
+  const [frequency,setFrequency]=useState("daily");
+  const [hour,setHour]=useState(8);
+  const [tz]=useState(()=>{ try{ return Intl.DateTimeFormat().resolvedOptions().timeZone; }catch(e){ return "UTC"; } });
+  const [loading,setLoading]=useState(true);
+  const [saving,setSaving]=useState(false);
+  const [saved,setSaved]=useState(false);
+  const [err,setErr]=useState(null);
+
+  useEffect(()=>{
+    apiPost("/.netlify/functions/reminders",{action:"settings_get"})
+      .then(r=>{ setEnabled(r.reminder_enabled??false); setFrequency(r.reminder_frequency??"daily"); setHour(r.reminder_hour??8); setLoading(false); })
+      .catch(()=>setLoading(false));
+  },[]);
+
+  async function save() {
+    setSaving(true); setErr(null); setSaved(false);
+    try {
+      await apiPost("/.netlify/functions/reminders",{ action:"settings_save", reminder_enabled:enabled, reminder_frequency:frequency, reminder_hour:hour, reminder_tz:tz });
+      setSaved(true); setTimeout(()=>setSaved(false),2500);
+    } catch(e) { setErr("Couldn't save. Try again."); }
+    setSaving(false);
+  }
+
+  const HOURS = Array.from({length:17},(_,i)=>i+6); // 6 AM – 10 PM
+  function hourLabel(h) {
+    if(h===0) return "12 AM"; if(h<12) return `${h} AM`;
+    if(h===12) return "12 PM"; return `${h-12} PM`;
+  }
+  const tzDisplay = tz.replace(/_/g," ");
+
+  if(loading) return (
+    <div style={{display:"flex",alignItems:"center",justifyContent:"center",minHeight:"100vh"}}>
+      <div style={{width:"24px",height:"24px",borderRadius:"50%",border:"1.5px solid transparent",borderTopColor:C.gold,animation:"spin 1s linear infinite"}}/>
+    </div>
+  );
+
+  return (
+    <div style={{padding:"48px 24px 80px",maxWidth:"440px",margin:"0 auto"}}>
+      <Fade>
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:"32px"}}>
+          <div>
+            <div style={{fontSize:"18px",marginBottom:"6px"}}>✦</div>
+            <h2 style={{fontFamily:F.display,fontSize:"24px",fontWeight:"400",color:C.text,margin:0}}>Daily Reminders</h2>
+          </div>
+          <button onClick={onBack} style={{background:"none",border:"none",color:`${C.gold}88`,fontFamily:F.body,fontSize:"12px",cursor:"pointer",textDecoration:"underline"}}>← Home</button>
+        </div>
+
+        <p style={{fontFamily:F.body,fontSize:"13px",color:C.textDim,lineHeight:"1.75",marginBottom:"28px"}}>A quiet nudge to check in with yourself — no streaks, no pressure. Just a question, once a day.</p>
+
+        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",background:"rgba(245,239,230,0.02)",border:"1px solid rgba(200,168,130,0.16)",borderRadius:"14px",padding:"16px 18px",marginBottom:"20px"}}>
+          <div>
+            <p style={{fontFamily:F.body,fontSize:"14px",color:C.text,margin:"0 0 3px"}}>Send me a daily reminder</p>
+            <p style={{fontFamily:F.body,fontSize:"12px",color:C.textFaint,margin:0}}>One question. One moment. No tracking.</p>
+          </div>
+          <button onClick={()=>setEnabled(e=>!e)} style={{width:"44px",height:"24px",borderRadius:"12px",background:enabled?C.gold:"rgba(245,239,230,0.1)",border:"none",cursor:"pointer",position:"relative",transition:"background 0.25s ease",flexShrink:0}}>
+            <span style={{position:"absolute",top:"3px",left:enabled?"23px":"3px",width:"18px",height:"18px",borderRadius:"50%",background:enabled?"#1A1510":"rgba(245,239,230,0.4)",transition:"left 0.25s ease",display:"block"}}/>
+          </button>
+        </div>
+
+        {enabled&&(
+          <Fade>
+            <div style={{marginBottom:"16px"}}>
+              <label style={{display:"block",fontFamily:F.body,fontSize:"10px",color:`${C.gold}99`,letterSpacing:"1.5px",textTransform:"uppercase",marginBottom:"10px"}}>How often?</label>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:"8px"}}>
+                {[["daily","Every day"],["weekdays","Weekdays only"]].map(([val,lbl])=>(
+                  <button key={val} onClick={()=>setFrequency(val)} style={{background:frequency===val?"rgba(200,168,130,0.12)":"rgba(245,239,230,0.02)",border:`1px solid ${frequency===val?C.gold:"rgba(200,168,130,0.18)"}`,borderRadius:"10px",padding:"11px 14px",color:frequency===val?C.text:C.textDim,fontFamily:F.body,fontSize:"13px",cursor:"pointer",transition:"all 0.18s ease"}}>{lbl}</button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{marginBottom:"16px"}}>
+              <label style={{display:"block",fontFamily:F.body,fontSize:"10px",color:`${C.gold}99`,letterSpacing:"1.5px",textTransform:"uppercase",marginBottom:"10px"}}>What time?</label>
+              <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:"6px"}}>
+                {HOURS.map(h=>(
+                  <button key={h} onClick={()=>setHour(h)} style={{background:hour===h?"rgba(200,168,130,0.15)":"rgba(245,239,230,0.02)",border:`1px solid ${hour===h?C.gold:"rgba(200,168,130,0.14)"}`,borderRadius:"8px",padding:"9px 4px",color:hour===h?C.gold:C.textDim,fontFamily:F.body,fontSize:"12px",cursor:"pointer",transition:"all 0.15s ease"}}>{hourLabel(h)}</button>
+                ))}
+              </div>
+            </div>
+
+            <p style={{fontFamily:F.body,fontSize:"12px",color:C.textFaint,marginBottom:"24px"}}>
+              Timezone detected: <span style={{color:C.textDim}}>{tzDisplay}</span>
+            </p>
+          </Fade>
+        )}
+
+        {!enabled&&!loading&&(
+          <p style={{fontFamily:F.body,fontSize:"13px",color:C.textFaint,lineHeight:"1.75",marginBottom:"24px"}}>Reminders are paused. Turn on above to get a quiet daily nudge.</p>
+        )}
+
+        <GoldBtn onClick={save} disabled={saving}>{saving?"Saving…":"Save"}</GoldBtn>
+        {saved&&<p style={{fontFamily:F.body,fontSize:"12px",color:C.gold,textAlign:"center",marginTop:"10px"}}>Saved ✦</p>}
+        {err&&<p style={{fontFamily:F.body,fontSize:"12px",color:C.red,textAlign:"center",marginTop:"10px"}}>{err}</p>}
+      </Fade>
+    </div>
+  );
+}
+
 // ─── Root ─────────────────────────────────────────────────────────────────────
 
-const S = { WELCOME:"welcome", INPUT:"input", RESPONSE:"response", V2:"v2", CRISIS:"crisis", PREVIEW_GATE:"preview_gate", FOUNDING_MEMBER:"founding_member", CANCEL:"cancel", JOURNAL:"journal" };
+const S = { WELCOME:"welcome", INPUT:"input", RESPONSE:"response", V2:"v2", CRISIS:"crisis", PREVIEW_GATE:"preview_gate", FOUNDING_MEMBER:"founding_member", CANCEL:"cancel", JOURNAL:"journal", REMINDERS:"reminders" };
 
 function App() {
   const [screen,setScreen]=useState(S.WELCOME);
@@ -1850,21 +1964,76 @@ function App() {
   const [loggedIn,setLoggedIn]=useState(false);
   const [tweakData,setTweakData]=useState({});
   const [v1JournalId,setV1JournalId]=useState(null);
+  // Holds a prompt index from ?prompt=N until auth resolves, then routes to V1Input.
+  const pendingPromptRef = useRef(null);
+  const reminderSourceRef = useRef(false);
 
   useEffect(()=>{
-    // Handle the return from Stripe Checkout (?checkout=success|cancel).
     const params = new URLSearchParams(window.location.search);
+
+    // ── ?prompt=N deep-link from reminder email ────────────────────────────
+    const promptParam = params.get("prompt");
+    if (promptParam !== null) {
+      const idx = parseInt(promptParam, 10);
+      if (!isNaN(idx) && idx >= 0 && idx < RITUAL_PROMPTS.length) {
+        pendingPromptRef.current = idx;
+        if (params.get("utm_source") === "reminder") reminderSourceRef.current = true;
+      }
+    }
+
+    // ── ?unsubscribe=<token> 1-click pause ────────────────────────────────
+    const unsubToken = params.get("unsubscribe");
+    const unsubEmail = params.get("email");
+    if (unsubToken && unsubEmail) {
+      fetch("/.netlify/functions/reminders", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({ action:"unsubscribe", token:unsubToken, email:unsubEmail })
+      }).catch(()=>{});
+      setCheckoutMsg("Reminders paused. You can turn them back on anytime in Settings.");
+    }
+
+    // Clean URL after reading all params
+    if (promptParam !== null || unsubToken) {
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+
+    // ── Stripe Checkout return ─────────────────────────────────────────────
     const result = params.get("checkout");
     if (result==="success") { setCheckoutMsg("You're in. Welcome ✦"); if (PAYWALL_ENABLED) setScreen(S.FOUNDING_MEMBER); }
     else if (result==="cancel") setCheckoutMsg("Checkout cancelled — no charge was made.");
     if (result) window.history.replaceState({}, "", window.location.pathname);
-    // Track auth state for journal nav visibility
-    authSession().then(s=>setLoggedIn(!!s));
-    if (SB) SB.auth.onAuthStateChange((_,session)=>setLoggedIn(!!session));
+
+    // ── Auth state + pending prompt resolution ─────────────────────────────
+    const utmSrc = params.get("utm_source");
+    const resolveSession = (session) => {
+      setLoggedIn(!!session);
+      if (session && pendingPromptRef.current !== null) {
+        const idx = pendingPromptRef.current;
+        pendingPromptRef.current = null;
+        setTweakData({ situation: RITUAL_PROMPTS[idx] });
+        setScreen(S.INPUT);
+        if (reminderSourceRef.current) {
+          apiPost("/.netlify/functions/reminders",{ action:"log_event", event:"reminder_clicked", meta:{ prompt_index:idx } }).catch(()=>{});
+          reminderSourceRef.current = false;
+        }
+      }
+      // log app_opened once per session for logged-in users
+      if (session) {
+        try {
+          if (!sessionStorage.getItem("sak_opened")) {
+            sessionStorage.setItem("sak_opened","1");
+            const src = ["reminder","pwa_homescreen"].includes(utmSrc) ? utmSrc : "organic";
+            apiPost("/.netlify/functions/reminders",{ action:"log_event", event:"app_opened", meta:{ source:src } }).catch(()=>{});
+          }
+        } catch(e) {}
+      }
+    };
+    authSession().then(resolveSession);
+    if (SB) SB.auth.onAuthStateChange((_,session)=>resolveSession(session));
   },[]);
 
   // Hide journal nav while the user is mid-session so it doesn't distract
-  const HIDE_JOURNAL_NAV = screen===S.JOURNAL||screen===S.PREVIEW_GATE||screen===S.FOUNDING_MEMBER;
+  const HIDE_JOURNAL_NAV = screen===S.JOURNAL||screen===S.PREVIEW_GATE||screen===S.FOUNDING_MEMBER||screen===S.REMINDERS;
 
   return (
     <div style={{ minHeight:"100vh", background:C.bg, backgroundImage:`radial-gradient(ellipse at 15% 15%, rgba(200,168,130,0.07) 0%, transparent 55%), radial-gradient(ellipse at 85% 85%, rgba(139,110,80,0.05) 0%, transparent 55%)`, position:"relative", overflow:"hidden" }}>
@@ -1875,13 +2044,14 @@ function App() {
         <div onClick={()=>setCheckoutMsg(null)} style={{ position:"fixed", top:"16px", left:"50%", transform:"translateX(-50%)", zIndex:10, background:"rgba(200,168,130,0.12)", border:`1px solid ${C.gold}`, borderRadius:"100px", padding:"10px 20px", color:C.text, fontFamily:F.body, fontSize:"13px", cursor:"pointer", backdropFilter:"blur(8px)" }}>{checkoutMsg}</div>
       )}
       {loggedIn&&!HIDE_JOURNAL_NAV&&(
-        <div style={{ position:"fixed", top:"16px", right:"16px", zIndex:9 }}>
+        <div style={{ position:"fixed", top:"16px", right:"16px", zIndex:9, display:"flex", gap:"8px" }}>
+          <button onClick={()=>setScreen(S.REMINDERS)} style={{ background:"rgba(200,168,130,0.07)", border:"1px solid rgba(200,168,130,0.22)", borderRadius:"100px", padding:"8px 14px", color:`${C.gold}BB`, fontFamily:F.body, fontSize:"11px", letterSpacing:"1.5px", textTransform:"uppercase", cursor:"pointer", backdropFilter:"blur(8px)" }}>Reminders</button>
           <button onClick={()=>setScreen(S.JOURNAL)} style={{ background:"rgba(200,168,130,0.1)", border:"1px solid rgba(200,168,130,0.3)", borderRadius:"100px", padding:"8px 16px", color:C.gold, fontFamily:F.body, fontSize:"11px", letterSpacing:"1.5px", textTransform:"uppercase", cursor:"pointer", backdropFilter:"blur(8px)" }}>Journal ✦</button>
         </div>
       )}
       <div style={{ position:"relative", zIndex:1 }}>
         {screen===S.WELCOME&&<V1Welcome onStart={()=>setScreen(S.INPUT)}/>}
-        {screen===S.INPUT&&<V1Input onContinue={d=>{ setTweakData({}); setData(d); saveUser(d.name, d.email); const discoveryLabel=(DISCOVERY_SOURCES.find(s=>s.id===d.discoverySource)||{}).label; subscribeToFlodesk(d.name, d.email, SEGMENT_APP, discoveryLabel?{discovered_via:discoveryLabel}:undefined); setScreen(isCrisis(d.situation)?S.CRISIS:((PAYWALL_ENABLED&&hasPreviewed())?S.PREVIEW_GATE:S.RESPONSE)); }} onCancelSubscription={()=>setScreen(S.CANCEL)} initialSituation={tweakData.situation||""} initialFeeling={tweakData.feeling||null}/>}
+        {screen===S.INPUT&&<V1Input onContinue={d=>{ const fromReminder=!!(tweakData.situation&&RITUAL_PROMPTS.includes(tweakData.situation)); setTweakData({}); setData(d); saveUser(d.name, d.email); const discoveryLabel=(DISCOVERY_SOURCES.find(s=>s.id===d.discoverySource)||{}).label; subscribeToFlodesk(d.name, d.email, SEGMENT_APP, discoveryLabel?{discovered_via:discoveryLabel}:undefined); apiPost("/.netlify/functions/reminders",{action:"log_event",event:"reflection_started",meta:{from_reminder:fromReminder}}).catch(()=>{}); setScreen(isCrisis(d.situation)?S.CRISIS:((PAYWALL_ENABLED&&hasPreviewed())?S.PREVIEW_GATE:S.RESPONSE)); }} onCancelSubscription={()=>setScreen(S.CANCEL)} initialSituation={tweakData.situation||""} initialFeeling={tweakData.feeling||null}/>}
         {screen===S.CANCEL&&<CancelSurvey onBack={()=>setScreen(S.WELCOME)} onDone={()=>setScreen(S.WELCOME)}/>}
         {screen===S.CRISIS&&<CrisisScreen onContinue={()=>setScreen(S.RESPONSE)}/>}
         {screen===S.PREVIEW_GATE&&<PreviewGate initData={data} onUnlocked={()=>setScreen(S.RESPONSE)} onBack={()=>{ setData({}); setScreen(S.WELCOME); }}/>}
@@ -1889,6 +2059,7 @@ function App() {
         {screen===S.V2&&<V2App initData={data} linkedEntryId={v1JournalId} onFinish={()=>{ setData({}); setV1JournalId(null); setScreen(S.WELCOME); }}/>}
         {screen===S.FOUNDING_MEMBER&&<FoundingMemberPrompt onDone={()=>setScreen(S.WELCOME)}/>}
         {screen===S.JOURNAL&&<JournalScreen onBack={()=>setScreen(S.WELCOME)} onTweak={({situation,feeling})=>{ setTweakData({situation,feeling}); setScreen(S.INPUT); }}/>}
+        {screen===S.REMINDERS&&<ReminderSettings onBack={()=>setScreen(S.WELCOME)}/>}
       </div>
     </div>
   );
